@@ -11,7 +11,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import random
 import subprocess
 import tempfile
@@ -71,8 +73,9 @@ class BaseProvider:
 
     name = "base"
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, temperature: float | None = None) -> None:
         self.model = model
+        self.temperature = temperature
         self.actual_model = model  # уточняется по ответу, если провайдер сообщает модель
 
     def chat(self, system: str, user: str) -> str:
@@ -304,13 +307,57 @@ def get_provider(config) -> BaseProvider:
             config.model, config.openai_api_key, config.openai_base_url, config.temperature
         )
     if config.provider == "zai":
-        return ZaiCliProvider(config.model)
+        return ZaiCliProvider(config.model, config.temperature)
     raise LLMError(f"Неизвестный провайдер: {config.provider}")
 
 
+def cache_key(provider: BaseProvider, system: str, user: str) -> str:
+    """Хеш параметров запроса без ключей доступа."""
+    request = [provider.name, provider.model, provider.temperature, system, user]
+    serialized = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+class LLMCache:
+    """Хранит успешно разобранные ответы по хешу запроса."""
+
+    def __init__(self, directory: Path | str) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def load(self, key: str) -> dict | None:
+        try:
+            entry = json.loads((self.directory / f"{key}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(entry, dict) and "payload" in entry and isinstance(entry.get("model"), str):
+            return entry
+        return None
+
+    def save(self, key: str, payload, model: str) -> None:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.directory, delete=False
+            ) as temp:
+                temp_path = Path(temp.name)
+                json.dump({"payload": payload, "model": model}, temp, ensure_ascii=False)
+            os.replace(temp_path, self.directory / f"{key}.json")
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+
 def chat_json(provider: BaseProvider, system: str, user: str, log, what: str = "",
-              attempts: int = 4):
+              attempts: int = 4, *, cache: LLMCache | None = None):
     """Обращение к модели с ожиданием JSON-ответа и повторами при сбое разбора."""
+    if cache is not None:
+        key = cache_key(provider, system, user)
+        entry = cache.load(key)
+        if entry is not None:
+            provider.actual_model = entry["model"]
+            log(f"    ответ «{what or 'LLM'}» восстановлен из кэша")
+            return entry["payload"]
     error_note = ""
     for attempt in range(1, attempts + 1):
         prompt = user
@@ -322,7 +369,10 @@ def chat_json(provider: BaseProvider, system: str, user: str, log, what: str = "
             )
         try:
             raw = provider.chat(system, prompt)
-            return extract_json(raw)
+            payload = extract_json(raw)
+            if cache is not None:
+                cache.save(key, payload, provider.actual_model)
+            return payload
         except LLMError as exc:
             error_note = str(exc)[:200]
             if attempt < attempts:

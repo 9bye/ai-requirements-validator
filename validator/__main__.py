@@ -35,6 +35,8 @@ def main(argv=None) -> int:
     parser.add_argument("--cache-dir", default=None,
                         help="папка кэша ответов этапов: позволяет возобновить "
                              "прерванный прогон без повторных вызовов LLM")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="отключить чтение и запись кэша ответов LLM")
     args = parser.parse_args(argv)
 
     input_path = Path(args.input)
@@ -45,7 +47,7 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        config = load_config(args.provider, args.model, args.batch_size)
+        config = load_config(args.provider, args.model, args.batch_size, no_cache=args.no_cache)
     except ValueError as exc:
         print(f"Ошибка конфигурации: {exc}", file=sys.stderr)
         return 2

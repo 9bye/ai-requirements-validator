@@ -8,7 +8,8 @@ from ..models import ReportData, RequirementCheck, SetIssue, critical_defects, c
 
 def _esc(text: str) -> str:
     """Экранирует вертикальные черты для использования в таблицах (в одну строку)."""
-    return " ".join(str(text).replace("|", "\\|").split())
+    single_line = str(text).replace("\r\n", " ").replace("\r", " ")
+    return " ".join(single_line.replace("|", "\\|").split())
 
 
 def _quote_text(text: str) -> str:

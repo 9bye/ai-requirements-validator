@@ -164,24 +164,20 @@ SEVERITY_SYNONYMS = {
         "замечание", "замечания", "minor", "low", "info", "trivial",
         "низкий", "низкая", "низкое", "косметическое", "косметический",
         "стилистическое", "стилистический", "незначительный", "незначительная",
-        "незначительное",
+        "незначительное", "несущественный", "несущественная", "несущественное",
     },
 }
 
 
-def normalize_severity(value: str) -> str:
+def normalize_severity(raw: str) -> str:
     """Приводит серьёзность из ответа модели к каноническому значению шкалы."""
-    v = (value or "").strip().lower().replace("ё", "е").strip(" .!«»\"'")
-    if v in SEVERITY_SYNONYMS:
-        return v
+    words = set(re.findall(r"[^\W_]+", (raw or "").casefold().replace("ё", "е")))
     for canonical, synonyms in SEVERITY_SYNONYMS.items():
-        cleaned = {s.replace("ё", "е") for s in synonyms}
-        if v in cleaned:
+        if words & synonyms:
             return canonical
-    if "крит" in v or "blocker" in v or "высок" in v or "блокир" in v:
+    if any(word.startswith(("крит", "высок", "блокир")) for word in words):
         return "критично"
-    if ("существ" in v or "major" in v or "significant" in v
-            or "средн" in v or "medium" in v):
+    if any(word.startswith(("существен", "средн")) for word in words):
         return "существенно"
     return "замечание"
 

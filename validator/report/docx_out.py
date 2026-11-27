@@ -31,12 +31,12 @@ SEVERITY_COLORS = {
     "замечание": COLOR_MUTED,
 }
 
-_FENCE_RE = re.compile(r"^\s*```+\S*\s*$")
+_FENCE_RE = re.compile(r"^[ \t]*(?:`{3,}[^`]*|~{3,}.*)$")
 
 
 def _clean(text: str) -> str:
     """Убирает markdown-фенсы и лишние пустые строки из текста модели."""
-    lines = [line for line in str(text).split("\n") if not _FENCE_RE.match(line)]
+    lines = [line for line in str(text).splitlines() if not _FENCE_RE.match(line)]
     cleaned = "\n".join(lines)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
@@ -223,12 +223,7 @@ def _render_check_docx(doc, check) -> None:
           italic=True, color=COLOR_MUTED, space_after=4)
     _quote(doc, req.text)
 
-    if check.verdict == "не проверено":
-        verdict_color = COLOR_MUTED
-    elif check.violations:
-        verdict_color = COLOR_CRITICAL
-    else:
-        verdict_color = COLOR_TEXT
+    verdict_color = COLOR_CRITICAL if bool(check.violations) else COLOR_TEXT
     p = _para(doc, "Вердикт: ", align=WD_ALIGN_PARAGRAPH.LEFT, space_after=4)
     verdict_run = p.add_run(check.verdict)
     _set_run(verdict_run, bold=True, color=verdict_color)
@@ -243,7 +238,7 @@ def _render_check_docx(doc, check) -> None:
                   align=WD_ALIGN_PARAGRAPH.LEFT, bold=False, space_before=6, space_after=2)
         _severity_run(p, violation.severity)
         standard_run = p.add_run(f"  ({violation.standard})")
-        _set_run(standard_run, size=9.5, color=COLOR_MUTED)
+        _set_run(standard_run, size=9.5, italic=True, color=COLOR_MUTED)
         if violation.quote:
             _quote(doc, violation.quote)
         if violation.description:

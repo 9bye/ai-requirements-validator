@@ -30,6 +30,7 @@ class Config:
     gemini_api_key: str = ""
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
+    no_cache: bool = False
 
 
 def _env_int(name: str, default: int) -> int:
@@ -47,7 +48,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def load_config(provider: str | None = None, model: str | None = None,
-                batch_size: int | None = None) -> Config:
+                batch_size: int | None = None, *, no_cache: bool = False) -> Config:
     """Собирает конфигурацию из аргументов CLI и переменных окружения (.env).
 
     Приоритет: аргумент CLI → переменная окружения → значение по умолчанию.
@@ -74,6 +75,7 @@ def load_config(provider: str | None = None, model: str | None = None,
             model=resolved_model,
             temperature=temperature,
             batch_size=resolved_batch,
+            no_cache=no_cache,
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         )
 
@@ -84,6 +86,7 @@ def load_config(provider: str | None = None, model: str | None = None,
             model=resolved_model,
             temperature=temperature,
             batch_size=resolved_batch,
+            no_cache=no_cache,
             openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "").strip()
             or "https://api.openai.com/v1",
@@ -97,4 +100,5 @@ def load_config(provider: str | None = None, model: str | None = None,
         model=resolved_model,
         temperature=temperature,
         batch_size=resolved_batch,
+        no_cache=no_cache,
     )
