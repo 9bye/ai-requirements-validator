@@ -3,12 +3,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..models import ReportData, RequirementCheck, SetIssue
+from ..models import ReportData, RequirementCheck, SetIssue, critical_defects, criterion_distribution
 
 
 def _esc(text: str) -> str:
-    """Экранирует вертикальные черты для использования в таблицах."""
-    return text.replace("|", "\\|").replace("\n", " ")
+    """Экранирует вертикальные черты для использования в таблицах (в одну строку)."""
+    return " ".join(str(text).replace("|", "\\|").split())
+
+
+def _quote_text(text: str) -> str:
+    """Цитата в блоке с сохранением переноса строк."""
+    lines = str(text).rstrip().split("\n") or [""]
+    return "\n".join(f"> {line}".rstrip() for line in lines)
 
 
 def _render_check(check: RequirementCheck) -> str:
@@ -16,7 +22,7 @@ def _render_check(check: RequirementCheck) -> str:
     lines = [f"### {req.report_id} · {req.doc_ref} · {req.kind}"]
     lines.append(f"*Раздел: {req.section}*")
     lines.append("")
-    lines.append(f"> {req.text}")
+    lines.append(_quote_text(req.text))
     lines.append("")
     lines.append(f"**Вердикт:** {check.verdict}")
     if check.summary:
@@ -34,33 +40,59 @@ def _render_check(check: RequirementCheck) -> str:
         )
         lines.append("")
         if violation.quote:
-            lines.append(f"> Цитата: «{violation.quote}»")
+            lines.append(_quote_text(f"Цитата: «{violation.quote}»"))
             lines.append("")
         if violation.description:
             lines.append(f"Описание: {violation.description}")
+            lines.append("")
         if violation.recommendation:
             lines.append(f"Рекомендация: {violation.recommendation}")
         lines.append("")
     return "\n".join(lines)
 
 
-def _render_set_issue(issue: SetIssue) -> str:
+def _render_set_issue(issue: SetIssue, index: int) -> str:
     involved = ", ".join(issue.involved) if issue.involved else "набор в целом"
     lines = [
-        f"#### {issue.criterion} — серьёзность: **{issue.severity}** ({issue.standard})",
+        f"#### 4.{index}. {issue.criterion} — серьёзность: **{issue.severity}** ({issue.standard})",
         "",
         f"*Затронуто: {involved}*",
         "",
     ]
     if issue.quote:
-        lines.append(f"> {issue.quote}")
+        lines.append(_quote_text(issue.quote))
         lines.append("")
     if issue.description:
         lines.append(f"Описание: {issue.description}")
+        lines.append("")
     if issue.recommendation:
         lines.append(f"Рекомендация: {issue.recommendation}")
     lines.append("")
     return "\n".join(lines)
+
+
+def _render_verification(report: ReportData, subsection: int) -> list[str]:
+    log = report.verification
+    lines = [f"### 4.{subsection}. Самопроверка фактов", ""]
+    if log.checked == 0:
+        lines.append("Утверждений для самопроверки не было.")
+        lines.append("")
+        return lines
+    lines.append(
+        f"Проверено утверждений: **{log.checked}**; исключено как неподтверждённые: "
+        f"**{len(log.removed)}**. Исключённые утверждения не попадают в сводку и итог."
+    )
+    lines.append("")
+    if log.removed:
+        lines.append("| Исключённое утверждение | Критерий | Было | Причина исключения |")
+        lines.append("| :--- | :--- | :--- | :--- |")
+        for item in log.removed:
+            lines.append(
+                f"| {item.source} | {_esc(item.criterion)} | {_esc(item.severity)} | "
+                f"{_esc(item.description or '—')} → {_esc(item.reason)} |"
+            )
+        lines.append("")
+    return lines
 
 
 def render_markdown(report: ReportData) -> str:
@@ -117,11 +149,14 @@ def render_markdown(report: ReportData) -> str:
     if not report.set_check.issues:
         lines.append("Дефектов набора не выявлено.")
         lines.append("")
+        verification_subsection = 1
     else:
         lines.append("### 4.1. Дефекты набора")
         lines.append("")
-        for issue in report.set_check.issues:
-            lines.append(_render_set_issue(issue))
+        for index, issue in enumerate(report.set_check.issues, start=1):
+            lines.append(_render_set_issue(issue, index))
+        verification_subsection = 2
+    lines.extend(_render_verification(report, verification_subsection))
 
     # 5. Сводка
     lines.append("## 5. Сводка")
@@ -133,24 +168,29 @@ def render_markdown(report: ReportData) -> str:
                  f"существенно: {s.by_severity.get('существенно', 0)}, "
                  f"замечание: {s.by_severity.get('замечание', 0)})")
     lines.append("")
-    critical_rows = []
-    for check in report.checks:
-        for violation in check.violations:
-            if violation.severity == "критично":
-                critical_rows.append((check.requirement.report_id, check.requirement.doc_ref,
-                                      violation))
-    for issue in report.set_check.issues:
-        if issue.severity == "критично":
-            critical_rows.append((" / ".join(issue.involved) or "набор", "—", issue))
+
+    lines.append("### 5.1. Критичные дефекты")
+    lines.append("")
+    critical_rows = critical_defects(report)
     if critical_rows:
-        lines.append("### 5.1. Критичные дефекты")
-        lines.append("")
         for rid, doc_ref, item in critical_rows:
-            description = item.description if isinstance(item, SetIssue) else item.description
-            lines.append(f"- **{rid}** ({doc_ref}): {item.criterion} — {description}")
+            lines.append(f"- **{rid}** ({doc_ref}): {item.criterion} — {item.description}")
         lines.append("")
     else:
         lines.append("Критичных дефектов не выявлено.")
+        lines.append("")
+
+    lines.append("### 5.2. Распределение нарушений по критериям")
+    lines.append("")
+    distribution = criterion_distribution(report)
+    if distribution:
+        lines.append("| Критерий | Нарушений |")
+        lines.append("| :--- | ---: |")
+        for criterion, count in distribution:
+            lines.append(f"| {criterion} | {count} |")
+        lines.append("")
+    else:
+        lines.append("Нарушений не выявлено.")
         lines.append("")
 
     # 6. Итог
@@ -172,4 +212,5 @@ def render_markdown(report: ReportData) -> str:
 
 
 def write_markdown(report: ReportData, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_markdown(report), encoding="utf-8")

@@ -13,6 +13,11 @@ except ImportError:  # pragma: no cover
 
 PROVIDERS = ("gemini", "openai", "zai")
 
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_TEMPERATURE = 0.1
+DEFAULT_BATCH_SIZE = 6
+
 
 @dataclass
 class Config:
@@ -20,8 +25,8 @@ class Config:
 
     provider: str
     model: str
-    temperature: float = 0.2
-    batch_size: int = 4
+    temperature: float = DEFAULT_TEMPERATURE
+    batch_size: int = DEFAULT_BATCH_SIZE
     gemini_api_key: str = ""
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
@@ -55,14 +60,14 @@ def load_config(provider: str | None = None, model: str | None = None,
             f"Неизвестный провайдер «{resolved_provider}». Доступны: {', '.join(PROVIDERS)}"
         )
 
-    temperature = _env_float("LLM_TEMPERATURE", 0.2)
-    resolved_batch = batch_size if batch_size else _env_int("BATCH_SIZE", 4)
+    temperature = _env_float("LLM_TEMPERATURE", DEFAULT_TEMPERATURE)
+    resolved_batch = batch_size if batch_size else _env_int("BATCH_SIZE", DEFAULT_BATCH_SIZE)
     if resolved_batch < 1:
         resolved_batch = 1
 
     if resolved_provider == "gemini":
         resolved_model = (
-            model or os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.0-flash"
+            model or os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
         )
         return Config(
             provider=resolved_provider,
@@ -73,7 +78,7 @@ def load_config(provider: str | None = None, model: str | None = None,
         )
 
     if resolved_provider == "openai":
-        resolved_model = model or os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
+        resolved_model = model or os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
         return Config(
             provider=resolved_provider,
             model=resolved_model,

@@ -19,7 +19,8 @@ def main(argv=None) -> int:
         prog="validator",
         description=(
             "Агент проверки требований: нарезает документ на требования, проверяет каждое "
-            "и набор целиком по ISO/IEC/IEEE 29148:2018 и IEEE Std 830-1998, пишет отчёт."
+            "и набор целиком по ISO/IEC/IEEE 29148:2018 и IEEE Std 830-1998, самопроверяет "
+            "факты и пишет отчёт."
         ),
     )
     parser.add_argument("input", help="путь к документу требований (.md / .txt / .pdf)")
@@ -28,9 +29,12 @@ def main(argv=None) -> int:
                         help="провайдер LLM (по умолчанию из .env: PROVIDER, иначе gemini)")
     parser.add_argument("--model", default=None, help="имя модели (по умолчанию из .env)")
     parser.add_argument("--batch-size", type=int, default=None,
-                        help="сколько требований проверять за один вызов LLM (по умолчанию 4)")
+                        help="сколько требований проверять за один вызов LLM (по умолчанию 6)")
     parser.add_argument("--no-docx", action="store_true",
                         help="не создавать DOCX-копию отчёта")
+    parser.add_argument("--cache-dir", default=None,
+                        help="папка кэша ответов этапов: позволяет возобновить "
+                             "прерванный прогон без повторных вызовов LLM")
     args = parser.parse_args(argv)
 
     input_path = Path(args.input)
@@ -47,7 +51,9 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        report = run_validation(input_path, report_path, config, _log)
+        report = run_validation(input_path, report_path, config, _log,
+                                docx_enabled=not args.no_docx,
+                                cache_dir=args.cache_dir)
     except (ValueError, RuntimeError) as exc:
         print(f"Ошибка прогона: {exc}", file=sys.stderr)
         return 1

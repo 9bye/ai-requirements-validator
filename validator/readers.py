@@ -10,6 +10,16 @@ class DocumentError(ValueError):
     """Ошибка чтения входного документа."""
 
 
+def _table_to_markdown(table: list[list[str | None]]) -> str:
+    """Рендерит таблицу PDFplumber в текстовый вид, понятный модели."""
+    lines: list[str] = []
+    for row in table:
+        cells = [" ".join((cell or "").split()) for cell in row]
+        if any(cells):
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def _read_pdf(path: Path) -> str:
     try:
         import pdfplumber
@@ -22,7 +32,16 @@ def _read_pdf(path: Path) -> str:
     with pdfplumber.open(path) as pdf:
         for number, page in enumerate(pdf.pages, start=1):
             text = page.extract_text() or ""
-            parts.append(f"=== Страница {number} ===\n{text}")
+            chunks = [f"=== Страница {number} ===", text]
+            # Таблицы извлекаем отдельно: extract_text часто склеивает колонки,
+            # из-за чего строка таблицы теряет смысл для модели.
+            for index, table in enumerate(page.extract_tables(), start=1):
+                rendered = _table_to_markdown(table)
+                if rendered:
+                    chunks.append(f"--- Таблица {index} (страница {number}) ---")
+                    chunks.append(rendered)
+            parts.append("\n".join(chunk for chunk in chunks if chunk))
+
     text = "\n\n".join(parts).strip()
     if not text:
         raise DocumentError(

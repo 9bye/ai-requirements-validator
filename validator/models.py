@@ -36,7 +36,7 @@ class RequirementCheck:
     """Результат проверки отдельного требования."""
 
     requirement: Requirement
-    verdict: str                    # «дефектов не выявлено» / «выявлены дефекты»
+    verdict: str                    # «дефектов не выявлено» / «выявлены дефекты» / «не проверено»
     summary: str                    # краткий вывод по требованию
     violations: list[Violation] = field(default_factory=list)
 
@@ -60,6 +60,25 @@ class SetCheck:
 
     issues: list[SetIssue] = field(default_factory=list)
     summary: str = ""
+
+
+@dataclass
+class RemovedClaim:
+    """Утверждение, исключённое самопроверкой как не подтверждённое документом."""
+
+    source: str        # «Т-05» / «Т-03 / Т-09» / «набор»
+    criterion: str
+    severity: str      # изначальная серьёзность
+    description: str
+    reason: str        # почему не подтверждено
+
+
+@dataclass
+class VerificationLog:
+    """Итог этапа самопроверки фактов."""
+
+    checked: int = 0
+    removed: list[RemovedClaim] = field(default_factory=list)
 
 
 @dataclass
@@ -106,3 +125,27 @@ class ReportData:
     set_check: SetCheck
     stats: Stats
     conclusion: Conclusion
+    verification: VerificationLog = field(default_factory=VerificationLog)
+
+
+def critical_defects(report: ReportData) -> list[tuple[str, str, Violation | SetIssue]]:
+    """Единый список критичных дефектов: (ID в отчёте, ID в документе, дефект).
+
+    Общий для Markdown- и DOCX-рендеров, чтобы списки не расходились.
+    """
+    rows: list[tuple[str, str, Violation | SetIssue]] = []
+    for check in report.checks:
+        for violation in check.violations:
+            if violation.severity == "критично":
+                rows.append((check.requirement.report_id,
+                             check.requirement.doc_ref, violation))
+    for issue in report.set_check.issues:
+        if issue.severity == "критично":
+            rows.append((" / ".join(issue.involved) or "набор", "—", issue))
+    return rows
+
+
+def criterion_distribution(report: ReportData) -> list[tuple[str, int]]:
+    """Число нарушений по каждому критерию, отсортировано по убыванию."""
+    counts = report.stats.by_criterion
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))

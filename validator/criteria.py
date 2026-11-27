@@ -4,6 +4,10 @@
 Эти определения используются в промптах агента и в структуре отчёта.
 """
 
+from __future__ import annotations
+
+import re
+
 STD_29148_INDIV = "ISO/IEC/IEEE 29148:2018, п. 5.2.5"
 STD_29148_SET = "ISO/IEC/IEEE 29148:2018, п. 5.2.6"
 STD_830 = "IEEE Std 830-1998, п. 4.3"
@@ -36,7 +40,9 @@ INDIVIDUAL_CRITERIA = [
         STD_29148_INDIV,
         "Требование полностью описывает поведение: субъект, действие, объект, условия, "
         "ограничения, единицы измерения, источники данных. Внутри формулировки не спрятаны "
-        "пропуски вида «как обычно» / «и прочее».",
+        "пропуски вида «как обычно» / «и прочее». Недостающие детали при этом могут "
+        "задаваться в других разделах того же документа — неполнота фиксируется только "
+        "тогда, когда деталь не задана нигде.",
     ),
     (
         "Единичность (Singular)",
@@ -65,9 +71,11 @@ INDIVIDUAL_CRITERIA = [
     (
         "Соответствие форме (Conforming)",
         STD_29148_INDIV,
-        "Требование соответствует принятому шаблону: уникальная нумерация/идентификатор, "
-        "единый стиль, обязательные атрибуты (приоритет, источник), правильное место в "
-        "структуре документа.",
+        "Требование оформлено в принятом в документе стиле и занимает корректное место в "
+        "структуре документа (раздел, подраздел, таблица). Отсутствие у отдельного "
+        "требования собственного уникального идентификатора, приоритета или источника "
+        "ссылок — это дефект уровня набора (Ранжирование, Модифицируемость, "
+        "Трассируемость), а не этого критерия.",
     ),
 ]
 
@@ -77,14 +85,18 @@ SET_CRITERIA = [
         "Полнота набора (Complete)",
         STD_29148_SET,
         "Набор покрывает всё заявленное: цели, нормальные и альтернативные сценарии, "
-        "ошибочные ситуации, ограничения, данные, интеграции. Существенные ветви поведения "
-        "не пропущены.",
+        "ошибочные ситуации, ограничения, данные, интеграции, заявленные операции API. "
+        "Существенные ветви поведения не пропущены; незаполненные разделы-заглушки "
+        "фиксируются здесь.",
     ),
     (
         "Непротиворечивость (Consistent)",
         STD_29148_SET,
-        "Требования не противоречат друг другу по значениям, поведению и терминам; нет "
-        "дублирующих требований с расхождениями.",
+        "Требования не противоречат друг другу по значениям, поведению, терминам и "
+        "контрактам (в том числе контрактам REST API); нет дублирующих требований с "
+        "расхождениями. Противоречие — только когда два утверждения не могут быть "
+        "истинны одновременно; приёмочные сценарии, иллюстрирующие правило, "
+        "противоречием не являются.",
     ),
     (
         "Осуществимость набора (Feasible)",
@@ -95,8 +107,9 @@ SET_CRITERIA = [
     (
         "Понятность (Comprehensible)",
         STD_29148_SET,
-        "Набор читается связно: терминология единая и определённая, структура упорядочена, "
-        "каждое требование легко локализовать по идентификатору.",
+        "Набор читается связно: терминология единая и определённая, единицы измерения "
+        "согласованы, структура упорядочена, каждое требование легко локализовать по "
+        "идентификатору.",
     ),
     (
         "Возможность валидации (Able to be validated)",
@@ -127,13 +140,165 @@ SET_CRITERIA = [
 INDIVIDUAL_BY_NAME = {name: (std, desc) for name, std, desc in INDIVIDUAL_CRITERIA}
 SET_BY_NAME = {name: (std, desc) for name, std, desc in SET_CRITERIA}
 
-SEVERITY_GUIDE = """Шкала серьёзности (severity):
+SEVERITY_GUIDE = """Шкала серьёзности (severity), поле severity заполняй строго одним из значений:
 - «критично» — по формулировке нельзя однозначно реализовать или протестировать; требование
   противоречит другому требованию документа; ожидаемый результат не согласуется с целью или
   другими пунктами;
 - «существенно» — двусмысленность, неполнота или пропуск, которые нужно устранить до начала
   разработки;
 - «замечание» — стилистические и оформительские недостатки, не блокирующие разработку."""
+
+# Синонимы для нормализации серьёзности, которую вернула модель
+SEVERITY_SYNONYMS = {
+    "критично": {
+        "критично", "критический", "критическая", "критическое", "critical",
+        "high", "высокий", "высокая", "высокое", "blocker", "блокер",
+        "блокирующий", "блокирующая", "блокирующее",
+    },
+    "существенно": {
+        "существенно", "существенный", "существенная", "существенное",
+        "major", "significant", "medium", "moderate",
+        "средний", "средняя", "среднее",
+    },
+    "замечание": {
+        "замечание", "замечания", "minor", "low", "info", "trivial",
+        "низкий", "низкая", "низкое", "косметическое", "косметический",
+        "стилистическое", "стилистический", "незначительный", "незначительная",
+        "незначительное",
+    },
+}
+
+
+def normalize_severity(value: str) -> str:
+    """Приводит серьёзность из ответа модели к каноническому значению шкалы."""
+    v = (value or "").strip().lower().replace("ё", "е").strip(" .!«»\"'")
+    if v in SEVERITY_SYNONYMS:
+        return v
+    for canonical, synonyms in SEVERITY_SYNONYMS.items():
+        cleaned = {s.replace("ё", "е") for s in synonyms}
+        if v in cleaned:
+            return canonical
+    if "крит" in v or "blocker" in v or "высок" in v or "блокир" in v:
+        return "критично"
+    if ("существ" in v or "major" in v or "significant" in v
+            or "средн" in v or "medium" in v):
+        return "существенно"
+    return "замечание"
+
+
+# Частые «инверсные» формулировки моделей → канонический критерий
+CRITERION_ALIASES = {
+    "неоднозначность": "Однозначность (Unambiguous)",
+    "двусмысленность": "Однозначность (Unambiguous)",
+    "неполнота": "Полнота (Complete)",
+    "противоречивость": "Непротиворечивость (Consistent)",
+    "неточность": "Корректность (Correct)",
+    "ошибка": "Корректность (Correct)",
+    "неосуществимость": "Осуществимость (Feasible)",
+    "непроверяемость": "Проверяемость (Verifiable)",
+    "несоответствие форме": "Соответствие форме (Conforming)",
+    "нарушение формы": "Соответствие форме (Conforming)",
+    "дублирование": "Необходимость (Necessary)",
+    "лишнее проектное решение": "Уместность (Appropriate)",
+}
+
+
+def _norm(name: str) -> str:
+    """Нормализация названия критерия для сопоставления."""
+    lowered = (name or "").lower().replace("ё", "е")
+    return re.sub(r"[\s«»\"'()·.,;:—–\-]+", "", lowered)
+
+
+def canonical_criterion(name: str, prefer: str = "individual") -> str:
+    """Канонизирует название критерия из ответа модели.
+
+    prefer: «individual» — при проверке отдельного требования, «set» — при
+    проверке набора. Ищет точное совпадение, затем нормализованное, затем
+    совпадение по префиксу/вхождению; возвращает исходную строку, если ничего
+    не подошло.
+    """
+    raw = (name or "").strip()
+    if not raw:
+        return raw
+    if prefer == "set":
+        primary, secondary = SET_BY_NAME, INDIVIDUAL_BY_NAME
+    else:
+        primary, secondary = INDIVIDUAL_BY_NAME, SET_BY_NAME
+
+    if raw in primary or raw in secondary:
+        return raw
+    target = _norm(raw)
+    if not target:
+        return raw
+    if target in CRITERION_ALIASES:
+        aliased = CRITERION_ALIASES[target]
+        return canonical_criterion(aliased, prefer=prefer)
+    for table in (primary, secondary):
+        for full in table:
+            if _norm(full) == target:
+                return full
+    # Префиксные совпадения: «Полнота» → «Полнота (Complete)» или «Полнота набора (Complete)»
+    for table in (primary, secondary):
+        for full in table:
+            if _norm(full).startswith(target):
+                return full
+    # Стем-совпадение по первым четырём буквам: «Полная» → «Полнота (Complete)»
+    for table in (primary, secondary):
+        for full in table:
+            full_norm = _norm(full)
+            if len(target) >= 4 and len(full_norm) >= 4 and target[:4] == full_norm[:4]:
+                return full
+    # Вхождения: «Полнотанабора» внутри более длинной строки и т.п.
+    for table in (primary, secondary):
+        for full in table:
+            if target in _norm(full):
+                return full
+    return raw
+
+
+def _drop_set_word(name: str) -> str:
+    """«Полнота набора (Complete)» → «Полнота (Complete)» — аналог для отдельного требования."""
+    return re.sub(r"\s*набора\b", "", name)
+
+
+def _add_set_word(name: str) -> str:
+    """«Полнота (Complete)» → «Полнота набора (Complete)» — аналог для набора."""
+    return name.replace("Полнота ", "Полнота набора ", 1)
+
+
+def standard_for(criterion: str, scope: str = "individual") -> str:
+    """Определяет стандарт по названию критерия с учётом этапа проверки.
+
+    scope: «individual» или «set». Для неизвестных имён возвращает ссылку на
+    пункт стандарта, соответствующий этапу, а не всегда п. 5.2.5.
+    """
+    is_set = scope == "set"
+    primary, secondary = (SET_BY_NAME, INDIVIDUAL_BY_NAME) if is_set \
+        else (INDIVIDUAL_BY_NAME, SET_BY_NAME)
+    default = STD_29148_SET if is_set else STD_29148_INDIV
+    for table in (primary, secondary):
+        if criterion in table:
+            return table[criterion][0]
+    return default
+
+
+def remap_scope(criterion: str, scope: str) -> str:
+    """Перекладывает критерий на vocabulary нужного этапа.
+
+    Если модель на этапе отдельного требования вернула наборовый критерий
+    («Полнота набора (Complete)»), он заменяется аналогом для отдельного
+    требования («Полнота (Complete)») — и наоборот.
+    """
+    canonical = canonical_criterion(criterion, prefer=scope)
+    if scope == "individual" and canonical in SET_BY_NAME:
+        candidate = _drop_set_word(canonical)
+        if candidate in INDIVIDUAL_BY_NAME:
+            return candidate
+    if scope == "set" and canonical in INDIVIDUAL_BY_NAME:
+        candidate = _add_set_word(canonical)
+        if candidate in SET_BY_NAME:
+            return candidate
+    return canonical
 
 
 def criteria_block(criteria) -> str:
@@ -142,12 +307,3 @@ def criteria_block(criteria) -> str:
     for name, _std, desc in criteria:
         lines.append(f"- «{name}»: {desc}")
     return "\n".join(lines)
-
-
-def standard_for(criterion: str) -> str:
-    """Определяет стандарт по названию критерия; при неизвестном имени — п. 5.2.5."""
-    if criterion in INDIVIDUAL_BY_NAME:
-        return INDIVIDUAL_BY_NAME[criterion][0]
-    if criterion in SET_BY_NAME:
-        return SET_BY_NAME[criterion][0]
-    return STD_29148_INDIV

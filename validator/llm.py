@@ -5,10 +5,14 @@
 - openai  — любой OpenAI-совместимый API (OpenAI, vLLM, Ollama и т.п.);
 - zai     — обёртка над локальным CLI `z-ai chat` (используется для прогонов
   в среде разработки; модель фиксируется по фактическому ответу).
+
+Все HTTP-провайдеры повторяют запросы при сетевых сбоях и кодах 429/5xx
+с экспоненциальной паузой и учётом заголовка Retry-After.
 """
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import tempfile
 import time
@@ -22,6 +26,23 @@ class LLMError(RuntimeError):
 
 
 _JSON_DECODER = json.JSONDecoder()
+
+# Коды, при которых запрос стоит повторить с паузой (рейт-лимиты и сбои сервера)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_HTTP_ATTEMPTS = 4
+
+
+def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
+    """Пауза перед повтором: экспоненциальная с джиттером, не меньше Retry-After."""
+    delay = 2.0 * (2 ** (attempt - 1))  # 2, 4, 8, ... секунд
+    if response is not None:
+        retry_after = response.headers.get("Retry-After", "")
+        if retry_after:
+            try:
+                delay = max(delay, min(float(retry_after), 120.0))
+            except ValueError:
+                pass
+    return delay + random.uniform(0, 0.5 * delay)
 
 
 def extract_json(text: str):
@@ -73,6 +94,9 @@ class GeminiProvider(BaseProvider):
             )
         self.api_key = api_key
         self.temperature = temperature
+        # У моделей 2.5 размер ответа включает «мыслительные» токены, поэтому
+        # лимит увеличен, чтобы JSON не обрывался на середине.
+        self.max_output_tokens = 32768 if "2.5" in self.model else 8192
 
     def chat(self, system: str, user: str) -> str:
         url = self.API_URL.format(model=self.model)
@@ -81,25 +105,63 @@ class GeminiProvider(BaseProvider):
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": {
                 "temperature": self.temperature,
-                "maxOutputTokens": 8192,
+                "maxOutputTokens": self.max_output_tokens,
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            response = httpx.post(
-                url, params={"key": self.api_key}, json=payload, timeout=180
-            )
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Сетевая ошибка при обращении к Gemini: {exc}") from exc
-        if response.status_code != 200:
+        data: dict | None = None
+        last_response: httpx.Response | None = None
+        for attempt in range(1, MAX_HTTP_ATTEMPTS + 1):
+            try:
+                response = httpx.post(
+                    url, params={"key": self.api_key}, json=payload, timeout=180
+                )
+            except httpx.HTTPError as exc:
+                if attempt < MAX_HTTP_ATTEMPTS:
+                    time.sleep(_retry_delay(attempt))
+                    continue
+                raise LLMError(
+                    f"Сетевая ошибка при обращении к Gemini после "
+                    f"{MAX_HTTP_ATTEMPTS} попыток: {exc}"
+                ) from exc
+            last_response = response
+            if response.status_code in RETRYABLE_STATUS:
+                if attempt < MAX_HTTP_ATTEMPTS:
+                    time.sleep(_retry_delay(attempt, response))
+                    continue
+                break
+            if response.status_code != 200:
+                raise LLMError(
+                    f"Gemini вернул HTTP {response.status_code}: {response.text[:300]}"
+                )
+            data = response.json()
+            break
+
+        if data is None:
+            status = last_response.status_code if last_response is not None else "—"
+            body = last_response.text[:300] if last_response is not None else ""
             raise LLMError(
-                f"Gemini вернул HTTP {response.status_code}: {response.text[:300]}"
+                f"Gemini не ответил валидным ответом за {MAX_HTTP_ATTEMPTS} попыток "
+                f"(последний HTTP {status}): {body}"
             )
-        data = response.json()
+
+        # Фактическая версия модели может отличаться от запрошенной — фиксируем её.
+        model_version = data.get("modelVersion")
+        if model_version:
+            self.actual_model = str(model_version)
+
         try:
-            return data["candidates"][0]["content"]["parts"][0]["text"]
+            candidate = data["candidates"][0]
+            text = candidate["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError) as exc:
+            block_reason = data.get("promptFeedback", {}).get("blockReason")
+            if block_reason:
+                raise LLMError(f"Gemini заблокировал запрос: {block_reason}") from exc
             raise LLMError(f"Неожиданный формат ответа Gemini: {str(data)[:300]}") from exc
+        finish_reason = candidate.get("finishReason", "")
+        if finish_reason == "SAFETY":
+            raise LLMError("Gemini остановил генерацию по фильтру SAFETY")
+        return text
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -117,27 +179,69 @@ class OpenAICompatibleProvider(BaseProvider):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
+        self.json_mode = True  # отключается, если сервер не поддерживает response_format
 
     def chat(self, system: str, user: str) -> str:
         url = f"{self.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "temperature": self.temperature,
-        }
-        try:
-            response = httpx.post(url, headers=headers, json=payload, timeout=180)
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Сетевая ошибка при обращении к {self.base_url}: {exc}") from exc
-        if response.status_code != 200:
+
+        def build_payload(use_json_mode: bool) -> dict:
+            payload = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": self.temperature,
+            }
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            return payload
+
+        data: dict | None = None
+        last_response: httpx.Response | None = None
+        attempt = 1
+        while attempt <= MAX_HTTP_ATTEMPTS:
+            try:
+                response = httpx.post(
+                    url, headers=headers, json=build_payload(self.json_mode), timeout=180
+                )
+            except httpx.HTTPError as exc:
+                if attempt < MAX_HTTP_ATTEMPTS:
+                    time.sleep(_retry_delay(attempt))
+                    attempt += 1
+                    continue
+                raise LLMError(
+                    f"Сетевая ошибка при обращении к {self.base_url} после "
+                    f"{MAX_HTTP_ATTEMPTS} попыток: {exc}"
+                ) from exc
+            last_response = response
+            # Сервер не поддерживает JSON-режим — повторяем без response_format.
+            if (response.status_code == 400 and self.json_mode
+                    and "response_format" in response.text):
+                self.json_mode = False
+                continue
+            if response.status_code in RETRYABLE_STATUS:
+                if attempt < MAX_HTTP_ATTEMPTS:
+                    time.sleep(_retry_delay(attempt, response))
+                    attempt += 1
+                    continue
+                break
+            if response.status_code != 200:
+                raise LLMError(
+                    f"API вернул HTTP {response.status_code}: {response.text[:300]}"
+                )
+            data = response.json()
+            break
+
+        if data is None:
+            status = last_response.status_code if last_response is not None else "—"
+            body = last_response.text[:300] if last_response is not None else ""
             raise LLMError(
-                f"API вернул HTTP {response.status_code}: {response.text[:300]}"
+                f"API {self.base_url} не ответил валидным ответом за "
+                f"{MAX_HTTP_ATTEMPTS} попыток (последний HTTP {status}): {body}"
             )
-        data = response.json()
+
         if data.get("model"):
             self.actual_model = data["model"]
         try:
@@ -205,7 +309,7 @@ def get_provider(config) -> BaseProvider:
 
 
 def chat_json(provider: BaseProvider, system: str, user: str, log, what: str = "",
-              attempts: int = 3):
+              attempts: int = 4):
     """Обращение к модели с ожиданием JSON-ответа и повторами при сбое разбора."""
     error_note = ""
     for attempt in range(1, attempts + 1):
@@ -222,8 +326,10 @@ def chat_json(provider: BaseProvider, system: str, user: str, log, what: str = "
         except LLMError as exc:
             error_note = str(exc)[:200]
             if attempt < attempts:
-                log(f"    попытка {attempt}/{attempts} не удалась: {error_note}; повторяю...")
-                time.sleep(2 * attempt)
+                pause = min(2.0 * (2 ** (attempt - 1)), 30.0)
+                log(f"    попытка {attempt}/{attempts} не удалась: {error_note}; "
+                    f"повторяю через {pause:.0f} с...")
+                time.sleep(pause)
     raise LLMError(
         f"Не удалось получить валидный JSON за {attempts} попыток "
         f"({what or 'без описания'}): {error_note}"

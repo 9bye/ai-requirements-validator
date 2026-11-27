@@ -1,20 +1,22 @@
 """Рендер отчёта в DOCX через python-docx.
 
 Формат: A4, Times New Roman 11 pt, межстрочный интервал 1,3, таблицы с
-оформлением и повтором шапки, нумерация страниц в нижнем колонтитуле.
+фиксированной сеткой колонок (tblLayout fixed + tblGrid), повтором шапки,
+нумерацией страниц в нижнем колонтитуле.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from ..models import ReportData, SetIssue
+from ..models import ReportData, critical_defects, criterion_distribution
 
 BODY_FONT = "Times New Roman"
 COLOR_TEXT = RGBColor(0x1A, 0x1A, 0x1A)
@@ -29,6 +31,16 @@ SEVERITY_COLORS = {
     "замечание": COLOR_MUTED,
 }
 
+_FENCE_RE = re.compile(r"^\s*```+\S*\s*$")
+
+
+def _clean(text: str) -> str:
+    """Убирает markdown-фенсы и лишние пустые строки из текста модели."""
+    lines = [line for line in str(text).split("\n") if not _FENCE_RE.match(line)]
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
 
 def _set_run(run, size=11, bold=False, italic=False, color=None) -> None:
     run.font.name = BODY_FONT
@@ -40,7 +52,7 @@ def _set_run(run, size=11, bold=False, italic=False, color=None) -> None:
     rFonts = rPr.find(qn("w:rFonts"))
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
-        rPr.append(rFonts)
+        rPr.insert(0, rFonts)
     for attr in ("w:ascii", "w:hAnsi", "w:cs"):
         rFonts.set(qn(attr), BODY_FONT)
 
@@ -55,7 +67,7 @@ def _para(doc, text="", align=WD_ALIGN_PARAGRAPH.JUSTIFY, size=11, bold=False,
     if indent is not None:
         p.paragraph_format.left_indent = Cm(indent)
     if text:
-        run = p.add_run(text)
+        run = p.add_run(str(text))
         _set_run(run, size=size, bold=bold, italic=italic, color=color)
     return p
 
@@ -72,12 +84,18 @@ def _heading(doc, text, level=1) -> None:
     pPr = p._p.get_or_add_pPr()
     pStyle = OxmlElement("w:pStyle")
     pStyle.set(qn("w:val"), f"Heading{level}")
-    pPr.append(pStyle)
+    # По схеме OOXML pStyle обязан быть первым дочерним элементом pPr.
+    pPr.insert(0, pStyle)
 
 
 def _quote(doc, text) -> None:
-    p = _para(doc, f"«{text}»", align=WD_ALIGN_PARAGRAPH.LEFT, italic=True,
-              color=COLOR_MUTED, space_after=6, indent=0.6)
+    """Цитата с левой чертой; переносы строк сохраняются внутри одного абзаца."""
+    cleaned = _clean(text)
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p.paragraph_format.space_after = Pt(6)
+    p.paragraph_format.line_spacing = 1.3
+    p.paragraph_format.left_indent = Cm(0.6)
     pPr = p._p.get_or_add_pPr()
     pBdr = OxmlElement("w:pBdr")
     left = OxmlElement("w:left")
@@ -88,6 +106,13 @@ def _quote(doc, text) -> None:
     pBdr.append(left)
     pPr.append(pBdr)
 
+    lines = cleaned.split("\n") if cleaned else [""]
+    for index, line in enumerate(lines):
+        run = p.add_run(f"«{line}»" if len(lines) == 1 else line)
+        _set_run(run, italic=True, color=COLOR_MUTED)
+        if index < len(lines) - 1:
+            run.add_break(WD_BREAK.LINE)
+
 
 def _shade(cell, fill: str) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
@@ -97,17 +122,45 @@ def _shade(cell, fill: str) -> None:
     tcPr.append(shd)
 
 
+def _insert_in_tbl_pr(tblPr, element) -> None:
+    """Вставляет элемент в tblPr до w:tblLook (сохраняет порядок схемы OOXML)."""
+    look = tblPr.find(qn("w:tblLook"))
+    if look is not None:
+        tblPr.insert(list(tblPr).index(look), element)
+    else:
+        tblPr.append(element)
+
+
 def _table_setup(table, widths_cm, header_bold=True) -> None:
+    """Фиксированная раскладка: tblLayout fixed, tblGrid и ширины ячеек согласованы."""
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    tblPr = table._tbl.tblPr
+    table.autofit = False  # python-docx ставит <w:tblLayout w:type="fixed"/>
+
+    tbl = table._tbl
+    tblPr = tbl.tblPr
     margins = OxmlElement("w:tblCellMar")
     for tag, value in (("w:top", 60), ("w:start", 100), ("w:bottom", 60), ("w:end", 100)):
         el = OxmlElement(tag)
         el.set(qn("w:w"), str(value))
         el.set(qn("w:type"), "dxa")
         margins.append(el)
-    tblPr.append(margins)
+    _insert_in_tbl_pr(tblPr, margins)
+
+    # Общая ширина таблицы и сетка колонок — без них LibreOffice рвёт короткие ID.
+    total_twips = int(sum(Cm(w).twips for w in widths_cm))
+    tblW = tblPr.find(qn("w:tblW"))
+    if tblW is None:
+        tblW = OxmlElement("w:tblW")
+        tblPr.insert(0, tblW)
+    tblW.set(qn("w:type"), "dxa")
+    tblW.set(qn("w:w"), str(total_twips))
+
+    grid = tbl.find(qn("w:tblGrid"))
+    if grid is not None:
+        for index, col in enumerate(grid.findall(qn("w:gridCol"))):
+            if index < len(widths_cm):
+                col.set(qn("w:w"), str(int(Cm(widths_cm[index]).twips)))
+
     for row in table.rows:
         trPr = row._tr.get_or_add_trPr()
         cant = OxmlElement("w:cantSplit")
@@ -131,7 +184,7 @@ def _cell_text(cell, text, size=9.5, bold=False, color=None) -> None:
     p.alignment = WD_ALIGN_PARAGRAPH.LEFT
     p.paragraph_format.line_spacing = 1.15
     p.paragraph_format.space_after = Pt(0)
-    run = p.add_run(text)
+    run = p.add_run(_clean(text))
     _set_run(run, size=size, bold=bold, color=color)
 
 
@@ -142,6 +195,15 @@ def _add_page_number(doc) -> None:
     fld = OxmlElement("w:fldSimple")
     fld.set(qn("w:instr"), r"PAGE \* MERGEFORMAT")
     run = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    rFonts = OxmlElement("w:rFonts")
+    for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+        rFonts.set(qn(attr), BODY_FONT)
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), "18")  # 9 pt
+    rPr.append(rFonts)
+    rPr.append(sz)
+    run.append(rPr)
     text = OxmlElement("w:t")
     text.text = "1"
     run.append(text)
@@ -160,10 +222,16 @@ def _render_check_docx(doc, check) -> None:
     _para(doc, f"Раздел: {req.section}", align=WD_ALIGN_PARAGRAPH.LEFT, size=9.5,
           italic=True, color=COLOR_MUTED, space_after=4)
     _quote(doc, req.text)
+
+    if check.verdict == "не проверено":
+        verdict_color = COLOR_MUTED
+    elif check.violations:
+        verdict_color = COLOR_CRITICAL
+    else:
+        verdict_color = COLOR_TEXT
     p = _para(doc, "Вердикт: ", align=WD_ALIGN_PARAGRAPH.LEFT, space_after=4)
     verdict_run = p.add_run(check.verdict)
-    _set_run(verdict_run, bold=True,
-             color=COLOR_CRITICAL if "выявлены" in check.verdict else COLOR_TEXT)
+    _set_run(verdict_run, bold=True, color=verdict_color)
     if check.summary:
         _para(doc, check.summary)
 
@@ -174,9 +242,8 @@ def _render_check_docx(doc, check) -> None:
         p = _para(doc, f"Нарушение {number}: {violation.criterion} — ",
                   align=WD_ALIGN_PARAGRAPH.LEFT, bold=False, space_before=6, space_after=2)
         _severity_run(p, violation.severity)
-        p.add_run(f"  ({violation.standard})").font.size = Pt(9.5)
-        for run in p.runs:
-            run.font.name = BODY_FONT
+        standard_run = p.add_run(f"  ({violation.standard})")
+        _set_run(standard_run, size=9.5, color=COLOR_MUTED)
         if violation.quote:
             _quote(doc, violation.quote)
         if violation.description:
@@ -200,11 +267,38 @@ def _render_set_issue_docx(doc, issue, index: int) -> None:
         _para(doc, f"Рекомендация: {issue.recommendation}")
 
 
+def _render_verification_docx(doc, report: ReportData, subsection: int) -> None:
+    log = report.verification
+    _heading(doc, f"4.{subsection} Самопроверка фактов", level=3)
+    if log.checked == 0:
+        _para(doc, "Утверждений для самопроверки не было.", color=COLOR_MUTED)
+        return
+    _para(doc,
+          f"Проверено утверждений: {log.checked}; исключено как неподтверждённые: "
+          f"{len(log.removed)}. Исключённые утверждения не попадают в сводку и итог.")
+    if not log.removed:
+        return
+    table = doc.add_table(rows=len(log.removed) + 1, cols=4)
+    table.style = "Table Grid"
+    for index, header in enumerate((
+            "Исключённое утверждение", "Критерий", "Было", "Причина исключения")):
+        _cell_text(table.rows[0].cells[index], header, bold=True)
+    for index, item in enumerate(log.removed, start=1):
+        _cell_text(table.rows[index].cells[0], item.source)
+        _cell_text(table.rows[index].cells[1], item.criterion)
+        _cell_text(table.rows[index].cells[2], item.severity)
+        _cell_text(table.rows[index].cells[3],
+                   f"{item.description or '—'} → {item.reason}")
+    _table_setup(table, [3.2, 4.6, 2.0, 7.7])
+
+
 def render_docx(report: ReportData) -> Document:
     """Собирает DOCX-документ отчёта."""
     doc = Document()
 
     section = doc.sections[0]
+    section.page_width = Cm(21.0)   # A4: 21 × 29,7 см
+    section.page_height = Cm(29.7)
     section.top_margin = Cm(2)
     section.bottom_margin = Cm(2)
     section.left_margin = Cm(2)
@@ -254,7 +348,7 @@ def render_docx(report: ReportData) -> Document:
     for index, (key, value) in enumerate(passport_rows, start=1):
         _cell_text(table.rows[index].cells[0], key)
         _cell_text(table.rows[index].cells[1], value)
-    _table_setup(table, [5.5, 12.0])
+    _table_setup(table, [5.0, 12.5])
 
     # 2. Как агент нарезал требования
     _heading(doc, "2. Как агент нарезал требования", level=2)
@@ -274,7 +368,7 @@ def render_docx(report: ReportData) -> Document:
         _cell_text(row.cells[1], req.doc_ref)
         _cell_text(row.cells[2], req.section)
         _cell_text(row.cells[3], req.short)
-    _table_setup(table, [2.2, 3.6, 4.6, 7.0])
+    _table_setup(table, [2.4, 3.4, 4.4, 7.3])
 
     # 3. Проверка каждого требования
     _heading(doc, "3. Проверка каждого требования", level=2)
@@ -290,8 +384,10 @@ def render_docx(report: ReportData) -> Document:
               space_before=6)
         for index, issue in enumerate(report.set_check.issues, start=1):
             _render_set_issue_docx(doc, issue, index)
+        _render_verification_docx(doc, report, len(report.set_check.issues) + 1)
     else:
         _para(doc, "Дефектов набора не выявлено.", color=COLOR_MUTED)
+        _render_verification_docx(doc, report, 1)
 
     # 5. Сводка
     _heading(doc, "5. Сводка", level=2)
@@ -307,15 +403,7 @@ def render_docx(report: ReportData) -> Document:
         p = _para(doc, "•  " + text, align=WD_ALIGN_PARAGRAPH.LEFT)
         p.paragraph_format.left_indent = Cm(0.5)
 
-    critical_rows = []
-    for check in report.checks:
-        for violation in check.violations:
-            if violation.severity == "критично":
-                critical_rows.append((check.requirement.report_id,
-                                      check.requirement.doc_ref, violation))
-    for issue in report.set_check.issues:
-        if issue.severity == "критично":
-            critical_rows.append((" / ".join(issue.involved) or "набор", "—", issue))
+    critical_rows = critical_defects(report)
     if critical_rows:
         _para(doc, "Критичные дефекты:", bold=True, align=WD_ALIGN_PARAGRAPH.LEFT,
               space_before=8)
@@ -326,10 +414,24 @@ def render_docx(report: ReportData) -> Document:
     else:
         _para(doc, "Критичных дефектов не выявлено.", color=COLOR_MUTED)
 
+    distribution = criterion_distribution(report)
+    if distribution:
+        _para(doc, "Распределение нарушений по критериям:", bold=True,
+              align=WD_ALIGN_PARAGRAPH.LEFT, space_before=8)
+        table = doc.add_table(rows=len(distribution) + 1, cols=2)
+        table.style = "Table Grid"
+        _cell_text(table.rows[0].cells[0], "Критерий", bold=True)
+        _cell_text(table.rows[0].cells[1], "Нарушений", bold=True)
+        for index, (criterion, count) in enumerate(distribution, start=1):
+            _cell_text(table.rows[index].cells[0], criterion)
+            _cell_text(table.rows[index].cells[1], str(count))
+        _table_setup(table, [13.0, 4.5])
+
     # 6. Итог
     _heading(doc, "6. Итог", level=2)
-    p = _para(doc, report.conclusion.verdict, align=WD_ALIGN_PARAGRAPH.LEFT, bold=True)
-    p.runs[0].font.size = Pt(12)
+    if report.conclusion.verdict:
+        _para(doc, report.conclusion.verdict, align=WD_ALIGN_PARAGRAPH.LEFT,
+              bold=True, size=12)
     if report.conclusion.summary_text:
         _para(doc, report.conclusion.summary_text)
     if report.conclusion.top_fixes:
