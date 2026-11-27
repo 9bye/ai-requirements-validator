@@ -1,0 +1,19 @@
+# Секреты
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+*.egg-info/
+
+# Результаты прогонов (отчёты сдаются рядом с репозиторием, не вместо него)
+reports/*
+!reports/.gitkeep
+
+# IDE / ОС
+.idea/
+.vscode/
+.DS_Store

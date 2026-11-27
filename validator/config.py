@@ -1,0 +1,95 @@
+"""Конфигурация агента: провайдер LLM, модель, параметры пайплайна."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    def load_dotenv(*_args, **_kwargs) -> bool:
+        return False
+
+
+PROVIDERS = ("gemini", "openai", "zai")
+
+
+@dataclass
+class Config:
+    """Настройки прогона."""
+
+    provider: str
+    model: str
+    temperature: float = 0.2
+    batch_size: int = 4
+    gemini_api_key: str = ""
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def load_config(provider: str | None = None, model: str | None = None,
+                batch_size: int | None = None) -> Config:
+    """Собирает конфигурацию из аргументов CLI и переменных окружения (.env).
+
+    Приоритет: аргумент CLI → переменная окружения → значение по умолчанию.
+    """
+    load_dotenv()
+
+    resolved_provider = (provider or os.getenv("PROVIDER", "") or "gemini").strip().lower()
+    if resolved_provider not in PROVIDERS:
+        raise ValueError(
+            f"Неизвестный провайдер «{resolved_provider}». Доступны: {', '.join(PROVIDERS)}"
+        )
+
+    temperature = _env_float("LLM_TEMPERATURE", 0.2)
+    resolved_batch = batch_size if batch_size else _env_int("BATCH_SIZE", 4)
+    if resolved_batch < 1:
+        resolved_batch = 1
+
+    if resolved_provider == "gemini":
+        resolved_model = (
+            model or os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.0-flash"
+        )
+        return Config(
+            provider=resolved_provider,
+            model=resolved_model,
+            temperature=temperature,
+            batch_size=resolved_batch,
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        )
+
+    if resolved_provider == "openai":
+        resolved_model = model or os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
+        return Config(
+            provider=resolved_provider,
+            model=resolved_model,
+            temperature=temperature,
+            batch_size=resolved_batch,
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "").strip()
+            or "https://api.openai.com/v1",
+        )
+
+    # zai — обёртка над локальным CLI `z-ai chat`; модель фиксируется в паспорте
+    # по фактическому значению из ответа.
+    resolved_model = model or os.getenv("ZAI_MODEL", "").strip() or "glm-4-plus"
+    return Config(
+        provider=resolved_provider,
+        model=resolved_model,
+        temperature=temperature,
+        batch_size=resolved_batch,
+    )
